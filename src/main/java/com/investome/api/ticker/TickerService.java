@@ -59,21 +59,12 @@ public class TickerService {
         } catch (Exception ignored) {
         }
 
-        TickerResponse.IndexTicker kospi = prev != null && prev.getIndexes() != null
-                ? prev.getIndexes().getKOSPI()
-                : new TickerResponse.IndexTicker(null, null);
-
-        TickerResponse.IndexTicker nasdaq = prev != null && prev.getIndexes() != null
-                ? prev.getIndexes().getNASDAQ()
-                : new TickerResponse.IndexTicker(null, null);
-
-        TickerResponse.IndexTicker samsungElectronics = prev != null && prev.getStocks() != null
-                ? prev.getStocks().getSamsungElectronics()
-                : new TickerResponse.IndexTicker(null, null);
-
-        TickerResponse.IndexTicker skHynix = prev != null && prev.getStocks() != null
-                ? prev.getStocks().getSkHynix()
-                : new TickerResponse.IndexTicker(null, null);
+        // Always start from a fresh fetch. The previous snapshot is only a last resort when both
+        // the quote and chart endpoints fail, so a failing quote endpoint cannot freeze stale prices.
+        TickerResponse.IndexTicker kospi = null;
+        TickerResponse.IndexTicker nasdaq = null;
+        TickerResponse.IndexTicker samsungElectronics = null;
+        TickerResponse.IndexTicker skHynix = null;
 
         try {
             YahooQuoteResponse yahoo = fetchJson(
@@ -123,6 +114,14 @@ public class TickerService {
             }
         }
 
+        if (kospi == null && prev != null && prev.getIndexes() != null) {
+            kospi = prev.getIndexes().getKOSPI();
+        }
+
+        if (nasdaq == null && prev != null && prev.getIndexes() != null) {
+            nasdaq = prev.getIndexes().getNASDAQ();
+        }
+
         try {
             YahooQuoteResponse yahooStocks = fetchJson(
                     "https://query1.finance.yahoo.com/v7/finance/quote?symbols=005930.KS,000660.KS",
@@ -169,6 +168,14 @@ public class TickerService {
                 skHynix = fetchYahooChartMeta("000660.KS");
             } catch (Exception ignored) {
             }
+        }
+
+        if (samsungElectronics == null && prev != null && prev.getStocks() != null) {
+            samsungElectronics = prev.getStocks().getSamsungElectronics();
+        }
+
+        if (skHynix == null && prev != null && prev.getStocks() != null) {
+            skHynix = prev.getStocks().getSkHynix();
         }
 
         return new TickerResponse(
@@ -257,17 +264,25 @@ public class TickerService {
                         "?interval=1d&range=5d&includePrePost=false"
         );
 
-        JsonNode meta = json.path("chart").path("result").path(0).path("meta");
+        JsonNode result = json.path("chart").path("result").path(0);
+        JsonNode meta = result.path("meta");
         if (meta.isMissingNode() || meta.isNull()) {
             throw new IOException("No chart meta for " + symbol);
         }
 
-        Double price = asDouble(meta.get("regularMarketPrice"));
-        Double prevClose = asDouble(meta.get("previousClose"));
+        return parseChartTicker(result);
+    }
 
-        if (prevClose == null) {
-            prevClose = asDouble(meta.get("chartPreviousClose"));
-        }
+    /**
+     * Builds a ticker from a Yahoo chart result. meta.previousClose is used when present;
+     * otherwise the previous close is the last valid daily close before the current session.
+     * chartPreviousClose is never used: with range=5d it is the close from five trading days
+     * ago, which made the ticker show five-day change percentages.
+     */
+    static TickerResponse.IndexTicker parseChartTicker(JsonNode result) {
+        JsonNode meta = result.path("meta");
+        Double price = asDouble(meta.get("regularMarketPrice"));
+        Double prevClose = resolvePreviousClose(result, meta);
 
         Double changePct = null;
         if (price != null && prevClose != null && prevClose != 0) {
@@ -275,6 +290,51 @@ public class TickerService {
         }
 
         return new TickerResponse.IndexTicker(price, changePct);
+    }
+
+    static Double resolvePreviousClose(JsonNode result, JsonNode meta) {
+        Double previousClose = asDouble(meta.get("previousClose"));
+        if (previousClose != null && previousClose > 0) {
+            return previousClose;
+        }
+
+        JsonNode closes = result.path("indicators").path("quote").path(0).path("close");
+        if (!closes.isArray() || closes.isEmpty()) {
+            return null;
+        }
+
+        JsonNode timestamps = result.path("timestamp");
+        Long regularMarketTime = asLong(meta.get("regularMarketTime"));
+
+        int currentIndex = -1;
+        if (regularMarketTime != null && timestamps.isArray() && timestamps.size() == closes.size()) {
+            for (int i = closes.size() - 1; i >= 0; i--) {
+                Long timestamp = asLong(timestamps.get(i));
+                if (timestamp != null && timestamp <= regularMarketTime) {
+                    currentIndex = i;
+                    break;
+                }
+            }
+        }
+        if (currentIndex < 0) {
+            currentIndex = closes.size() - 1;
+        }
+
+        for (int i = currentIndex - 1; i >= 0; i--) {
+            Double close = asDouble(closes.get(i));
+            if (close != null && close > 0) {
+                return close;
+            }
+        }
+
+        return null;
+    }
+
+    private static Long asLong(JsonNode node) {
+        if (node == null || node.isNull() || !node.isNumber()) {
+            return null;
+        }
+        return node.asLong();
     }
 
     private String encodeSymbol(String symbol) {
@@ -292,7 +352,7 @@ public class TickerService {
         return new TickerResponse.CoinTicker(krw, change);
     }
 
-    private Double asDouble(JsonNode node) {
+    private static Double asDouble(JsonNode node) {
         if (node == null || node.isNull() || !node.isNumber()) {
             return null;
         }
